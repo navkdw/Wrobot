@@ -75,6 +75,11 @@ const float DXL_PROTOCOL_VERSION = 2.0;
 #define DZ2               10
 #define DZ4               10
 
+// RC 채널 배정 (Radiolink R8FM PPM)
+//   CH3 = 전후진 주행, CH4 = 조향, CH5 = 시퀀스 실행 스위치,
+//   CH6 = 시퀀스 선택(1/2 vs 3/4 세트), CH7 = 송신기 활성/수신 확인 스위치, CH8 = 중력 보정 ON/OFF
+//   (이전 배정: 주행 CH2, 활성 CH6, 시퀀스 선택 CH7)
+
 // PPM
 #define PPM_CH_NUM        8
 #define PPM_SYNC_US       4000      // 이보다 긴 간격 = 프레임 시작(Sync)
@@ -91,11 +96,11 @@ const float DXL_PROTOCOL_VERSION = 2.0;
 #define OBST_CONFIRM_CNT    3    // 연속 N회 새 측정에서 조건 만족 시 상태 전환 (노이즈 제거)
 #define TOF_STALE_MS        200  // 이 시간 동안 새 측정이 없으면 센서 고장 판정
 #define OBST_BLOCK_ON_FAULT 1    // 1: ToF 센서 고장 시에도 전진 차단 (안전 우선)
-#define FORWARD_SIGN        1    // fvCH2 > 0 이 전진이면 1, 반대면 -1
+#define FORWARD_SIGN        1    // fvDrive > 0 이 전진이면 1, 반대면 -1
 
 // ---- 수직 주행 하중(중력) 피드포워드 보정 ----
 // 로버 진행축 방향의 중력 성분 g_along = sin(pitch) (-1 ~ +1) 을 구해
-//   보정량 = GRAV_FF_GAIN * g_along  (단위: fvCH2 와 동일한 -400~+400 스케일)
+//   보정량 = GRAV_FF_GAIN * g_along  (단위: fvDrive 와 동일한 -400~+400 스케일)
 // 을 주행 명령에 더합니다. 수직 벽에서 진행방향이 정확히 위를 향하면 g_along = +1.
 // 처음에는 작은 게인으로 시험하고 실제 하중을 보며 키우세요.
 #define GRAV_FF_GAIN        60.0f  // [cmd/g] 기본값은 보수적 (최대 출력의 15%)
@@ -172,7 +177,7 @@ int   valueCH1, valueCH2, valueCH3, valueCH4, valueCH5, valueCH6, valueCH7, valu
 float avgCH1 = 1500, avgCH2 = 1500, avgCH3 = 1500, avgCH4 = 1500;
 float avgCH5 = 1500, avgCH6 = 1500, avgCH7 = 1500, avgCH8 = 1500;
 float preCH5 = 1500;
-float fvCH2 = 0, fvCH4 = 0;
+float fvDrive = 0, fvCH4 = 0;   // fvDrive: CH3 전후진 (-400~400)
 
 byte  Ocu  = 0;
 byte  mode = 0;
@@ -317,8 +322,8 @@ void loop() {
     // CH5 스위치 모드 변경 판별
     if (abs(preCH5 - avgCH5) > 60) {
       byte req = 0;
-      if (avgCH5 < 1300)      req = (avgCH7 < 1500) ? 1 : 2;
-      else if (avgCH5 > 1700) req = (avgCH7 < 1500) ? 3 : 4;
+      if (avgCH5 < 1300)      req = (avgCH6 < 1500) ? 1 : 2;
+      else if (avgCH5 > 1700) req = (avgCH6 < 1500) ? 3 : 4;
 
       if (req == 0) {
         if (seq_state != SEQ_IDLE) abortSequence(true);  // 중립 = 시퀀스 중단 후 원위치
@@ -331,7 +336,7 @@ void loop() {
 
     if (mode == 0) {
       // ---- 수동 주행 + 장애물 전진 차단 ----
-      float drive = fvCH2;
+      float drive = fvDrive;
       bool block_fwd = obstacle || (OBST_BLOCK_ON_FAULT && tof_fault);
       if (block_fwd && (drive * FORWARD_SIGN) > 0) {
         drive = 0;                                       // 전진만 차단, 후진/조향은 허용
@@ -667,7 +672,7 @@ void GetvalCH() {
   valueCH5 = c[5]; valueCH6 = c[6]; valueCH7 = c[7]; valueCH8 = c[8];
 
   bool link_alive = (last != 0) && ((micros() - last) < PPM_TIMEOUT_US);
-  Ocu = (link_alive && valueCH6 > 1100 && valueCH6 < 1900) ? 1 : 0;
+  Ocu = (link_alive && valueCH7 > 1100 && valueCH7 < 1900) ? 1 : 0;
 
   avgCH1 = avgCH1 * 0.5 + valueCH1 * 0.5;
   avgCH2 = avgCH2 * 0.5 + valueCH2 * 0.5;
@@ -678,10 +683,10 @@ void GetvalCH() {
   avgCH7 = avgCH7 * 0.8 + valueCH7 * 0.2;
   avgCH8 = avgCH8 * 0.8 + valueCH8 * 0.2;
 
-  fvCH2 = map(int(avgCH2), 1000, 2000, -400, 400);
-  if (fvCH2 <= -DZ2)     fvCH2 += DZ2;
-  else if (DZ2 <= fvCH2) fvCH2 -= DZ2;
-  else                   fvCH2 = 0;
+  fvDrive = map(int(avgCH3), 1000, 2000, -400, 400);
+  if (fvDrive <= -DZ2)     fvDrive += DZ2;
+  else if (DZ2 <= fvDrive) fvDrive -= DZ2;
+  else                     fvDrive = 0;
 
   fvCH4 = map(int(avgCH4), 1000, 2000, -400, 400);
   if (fvCH4 <= -DZ4)     fvCH4 += DZ4;
