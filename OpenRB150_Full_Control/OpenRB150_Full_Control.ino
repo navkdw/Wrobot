@@ -70,14 +70,14 @@ const float DXL_PROTOCOL_VERSION = 2.0;
 #define WP0               258
 #define WP1               90
 
-#define DZ2               10
+#define DZ3               10
 #define DZ4               10
 
 // PPM (Radiolink R8FM, PPM 모드, 8채널) - docs/RC_PPM_channel_read.md 참고
 //   - Pin 6 (PA20, EXTINT4) FALLING 엣지 인터럽트, 엣지 간격(us) = 채널 값
 //   - 간격 > 4000us 이면 Sync, 그 다음 간격부터 CH1 ~ CH8 순서
-//   - 채널 용도: CH2 주행(전/후), CH4 조향, CH5 시퀀스 선택 스위치,
-//                CH6 조종 허용(1100~1900us 일 때만 동작), CH7 시퀀스 세트 선택
+//   - 채널 용도: CH3 주행(전/후), CH4 조향, CH5 시퀀스 선택 스위치,
+//                CH6 시퀀스 세트 선택, CH7 조종 허용(1100~1900us 일 때만 동작)
 #define PPM_CH_NUM        8
 #define PPM_SYNC_US       4000      // 이보다 긴 간격 = 프레임 시작(Sync)
 #define PPM_TIMEOUT_US    100000UL  // 100ms 동안 프레임 없으면 수신 끊김 판정
@@ -93,7 +93,7 @@ const float DXL_PROTOCOL_VERSION = 2.0;
 #define OBST_CONFIRM_CNT    3    // 연속 N회 새 측정에서 조건 만족 시 상태 전환 (노이즈 제거)
 #define TOF_STALE_MS        200  // 이 시간 동안 새 측정이 없으면 센서 고장 판정
 #define OBST_BLOCK_ON_FAULT 1    // 1: ToF 센서 고장 시에도 전진 차단 (안전 우선)
-#define FORWARD_SIGN        1    // fvCH2 > 0 이 전진이면 1, 반대면 -1
+#define FORWARD_SIGN        1    // fvCH3 > 0 이 전진이면 1, 반대면 -1
 
 // 시퀀스
 #define SEQ_STEPS           16
@@ -136,7 +136,7 @@ float   ax = 0, ay = 0, az = 0;   // g      (기본 ±2g  : 16384 LSB/g)
 float   gx = 0, gy = 0, gz = 0;   // deg/s  (기본 ±2000: 16.4 LSB/dps)
 
 // PPM (ISR 공유 변수)
-volatile uint16_t      ppm_ch[PPM_CH_NUM + 1] = { 0, 1500, 1500, 1500, 1500, 0, 0, 1500, 1500 };
+volatile uint16_t      ppm_ch[PPM_CH_NUM + 1] = { 0, 1500, 1500, 1500, 1500, 0, 1500, 0, 1500 };  // CH7(조종 허용)=0: 첫 프레임 전 정지
 volatile uint8_t       ppm_idx = PPM_CH_NUM + 1;
 volatile unsigned long ppm_last_frame_us = 0;
 
@@ -145,7 +145,7 @@ int   valueCH1, valueCH2, valueCH3, valueCH4, valueCH5, valueCH6, valueCH7, valu
 float avgCH1 = 1500, avgCH2 = 1500, avgCH3 = 1500, avgCH4 = 1500;
 float avgCH5 = 1500, avgCH6 = 1500, avgCH7 = 1500, avgCH8 = 1500;
 float preCH5 = 1500;
-float fvCH2 = 0, fvCH4 = 0;
+float fvCH3 = 0, fvCH4 = 0;
 
 byte  Ocu  = 0;
 byte  mode = 0;
@@ -284,8 +284,8 @@ void loop() {
     // CH5 스위치 모드 변경 판별
     if (abs(preCH5 - avgCH5) > 60) {
       byte req = 0;
-      if (avgCH5 < 1300)      req = (avgCH7 < 1500) ? 1 : 2;
-      else if (avgCH5 > 1700) req = (avgCH7 < 1500) ? 3 : 4;
+      if (avgCH5 < 1300)      req = (avgCH6 < 1500) ? 1 : 2;
+      else if (avgCH5 > 1700) req = (avgCH6 < 1500) ? 3 : 4;
 
       if (req == 0) {
         if (seq_state != SEQ_IDLE) abortSequence(true);  // 중립 = 시퀀스 중단 후 원위치
@@ -298,7 +298,7 @@ void loop() {
 
     if (mode == 0) {
       // ---- 수동 주행 + 장애물 전진 차단 ----
-      float drive = fvCH2;
+      float drive = fvCH3;
       bool block_fwd = obstacle || (OBST_BLOCK_ON_FAULT && tof_fault);
       if (block_fwd && (drive * FORWARD_SIGN) > 0) {
         drive = 0;                                       // 전진만 차단, 후진/조향은 허용
@@ -578,7 +578,7 @@ void GetvalCH() {
   valueCH5 = c[5]; valueCH6 = c[6]; valueCH7 = c[7]; valueCH8 = c[8];
 
   bool link_alive = (last != 0) && ((micros() - last) < PPM_TIMEOUT_US);
-  Ocu = (link_alive && valueCH6 > 1100 && valueCH6 < 1900) ? 1 : 0;
+  Ocu = (link_alive && valueCH7 > 1100 && valueCH7 < 1900) ? 1 : 0;
 
   avgCH1 = avgCH1 * 0.5 + valueCH1 * 0.5;
   avgCH2 = avgCH2 * 0.5 + valueCH2 * 0.5;
@@ -589,10 +589,10 @@ void GetvalCH() {
   avgCH7 = avgCH7 * 0.8 + valueCH7 * 0.2;
   avgCH8 = avgCH8 * 0.8 + valueCH8 * 0.2;
 
-  fvCH2 = map(int(avgCH2), 1000, 2000, -400, 400);
-  if (fvCH2 <= -DZ2)     fvCH2 += DZ2;
-  else if (DZ2 <= fvCH2) fvCH2 -= DZ2;
-  else                   fvCH2 = 0;
+  fvCH3 = map(int(avgCH3), 1000, 2000, -400, 400);
+  if (fvCH3 <= -DZ3)     fvCH3 += DZ3;
+  else if (DZ3 <= fvCH3) fvCH3 -= DZ3;
+  else                   fvCH3 = 0;
 
   fvCH4 = map(int(avgCH4), 1000, 2000, -400, 400);
   if (fvCH4 <= -DZ4)     fvCH4 += DZ4;
