@@ -21,6 +21,9 @@
  *        delay(2000) 동안 Failsafe가 동작하지 않았음)
  *   - HC-12 송신 주기 100ms로 제한 (9600bps에서 20ms마다 ~55바이트 송신은 대역폭 초과)
  *   - [신규] 전방 장애물 감지 시 전진 자동 차단 (히스테리시스 + 연속 감지 확인)
+ *   - [신규] IMU 기반 수직 주행 하중(중력) 피드포워드 보정 (CH8 스위치로 ON/OFF)
+ *       오르막 방향으로 주행할 때는 출력을 더하고, 내리막 방향일 때는 출력을 줄임.
+ *       스틱 중립·RC 끊김·장애물 차단·IMU 이상 시에는 보정 0 (기존 페일세이프 그대로).
  *************************************************************************************************/
 
 #include <Arduino.h>
@@ -90,6 +93,25 @@ const float DXL_PROTOCOL_VERSION = 2.0;
 #define OBST_BLOCK_ON_FAULT 1    // 1: ToF 센서 고장 시에도 전진 차단 (안전 우선)
 #define FORWARD_SIGN        1    // fvCH2 > 0 이 전진이면 1, 반대면 -1
 
+// ---- 수직 주행 하중(중력) 피드포워드 보정 ----
+// 로버 진행축 방향의 중력 성분 g_along = sin(pitch) (-1 ~ +1) 을 구해
+//   보정량 = GRAV_FF_GAIN * g_along  (단위: fvCH2 와 동일한 -400~+400 스케일)
+// 을 주행 명령에 더합니다. 수직 벽에서 진행방향이 정확히 위를 향하면 g_along = +1.
+// 처음에는 작은 게인으로 시험하고 실제 하중을 보며 키우세요.
+#define GRAV_FF_GAIN        60.0f  // [cmd/g] 기본값은 보수적 (최대 출력의 15%)
+#define GRAV_FF_MAX         100.0f // 보정량 절대 상한 [cmd]
+#define GRAV_FF_CH_ON_US    1700   // CH8 이 이 값 초과일 때 보정 ON (스위치 상단)
+#define GRAV_FF_LPF_ALPHA   0.15f  // 가속도 저역통과 계수 (50Hz 기준 시정수 약 0.11s)
+#define GRAV_FF_G_MIN       0.75f  // |a| 가 이 범위를 벗어나면 진동/충격으로 보고
+#define GRAV_FF_G_MAX       1.25f  //   기울기 갱신을 멈춤 (직전 값 유지)
+#define IMU_STALE_MS        100    // 이 시간 동안 IMU 읽기 실패 시 보정 0
+// IMU 장착 방향: 로버 진행(전진)축이 BMI160 의 어느 축인지 / 부호
+//   0 = X, 1 = Y, 2 = Z.  전진 방향이 위를 향하도록 세웠을 때 그 축 값이 +1g 근처면 SIGN = 1
+#define IMU_FWD_AXIS        0
+#define IMU_FWD_SIGN        1
+#define IMU_LAT_AXIS        1      // 로버 좌우축 (롤 계산용)
+#define IMU_LAT_SIGN        1
+
 // 시퀀스
 #define SEQ_STEPS           16
 #define SEQ_POS_TOL_DEG     3.0f
@@ -129,6 +151,16 @@ int16_t raw_gx, raw_gy, raw_gz;
 int16_t raw_ax, raw_ay, raw_az;
 float   ax = 0, ay = 0, az = 0;   // g      (기본 ±2g  : 16384 LSB/g)
 float   gx = 0, gy = 0, gz = 0;   // deg/s  (기본 ±2000: 16.4 LSB/dps)
+unsigned long imu_last_ok_ms = 0; // 마지막 정상 읽기 시각
+
+// 중력 보정 상태
+float lpf_ax = 0, lpf_ay = 0, lpf_az = 1.0f;  // 저역통과된 가속도 [g]
+bool  lpf_init   = false;
+float g_along    = 0;      // 진행축 중력 성분 (sin(pitch)), 오르막 + / 내리막 -
+float imu_pitch  = 0;      // [deg] 진행축 기울기 (+ = 앞이 위)
+float imu_roll   = 0;      // [deg] 좌우 기울기
+bool  grav_ff_on = false;  // CH8 스위치 상태
+float grav_ff    = 0;      // 이번 주기 적용된 보정량 [cmd]
 
 // PPM (ISR 공유 변수)
 volatile uint16_t      ppm_ch[PPM_CH_NUM + 1] = { 0, 1500, 1500, 1500, 1500, 0, 0, 1500, 1500 };
@@ -181,7 +213,9 @@ void initDualVL6180X();
 bool readVL6180X();
 void updateObstacle(bool new_sample);
 bool initBMI160();
-void readBMI160();
+bool readBMI160();
+void updateTilt();
+float gravityFeedForward(float drive);
 void startSequence(byte m);
 void abortSequence(bool go_home);
 void runSequence();
@@ -273,7 +307,11 @@ void loop() {
   GetvalCH();
   bool new_tof = readVL6180X();
   updateObstacle(new_tof);
-  if (bmi160_ready) readBMI160();
+  if (bmi160_ready && readBMI160()) {
+    imu_last_ok_ms = millis();
+    updateTilt();
+  }
+  grav_ff_on = (Ocu == 1) && (avgCH8 > GRAV_FF_CH_ON_US);
 
   if (Ocu == 1) {
     // CH5 스위치 모드 변경 판별
@@ -298,16 +336,20 @@ void loop() {
       if (block_fwd && (drive * FORWARD_SIGN) > 0) {
         drive = 0;                                       // 전진만 차단, 후진/조향은 허용
       }
+      drive += gravityFeedForward(drive);                // 수직 주행 하중 보정 (차단 후 적용)
+      drive = constrain(drive, -400, 400);
       int drive_angle = map(int(drive), -400, 400, 0, 180);
       int steer_angle = map(int(fvCH4), -400, 400, 0, 180);
       mservoD.write(constrain(drive_angle, 0, 180));
       mservoS.write(constrain(steer_angle, 0, 180));
     } else {
+      grav_ff = 0;
       mservoD.write(90);
       mservoS.write(90);
       runSequence();
     }
   } else {
+    grav_ff = 0;
     // 조종기 수신 끊김: 모든 출력 정지, 시퀀스 중단 (서보는 현재 위치 유지)
     mservoD.write(90);
     mservoS.write(90);
@@ -532,10 +574,11 @@ bool initBMI160() {
   return true;
 }
 
-void readBMI160() {
+// 정상적으로 12바이트를 읽었으면 true
+bool readBMI160() {
   Wire.beginTransmission(bmi160_addr);
   Wire.write(BMI160_DATA_REG);
-  if (Wire.endTransmission(false) != 0) return;
+  if (Wire.endTransmission(false) != 0) return false;
 
   Wire.requestFrom(bmi160_addr, (uint8_t)12);
   if (Wire.available() >= 12) {
@@ -555,7 +598,58 @@ void readBMI160() {
     gx = raw_gx / 16.4f;
     gy = raw_gy / 16.4f;
     gz = raw_gz / 16.4f;
+    return true;
   }
+  while (Wire.available()) Wire.read();   // 부족하게 들어온 바이트 버림
+  return false;
+}
+
+static float imuAxis(uint8_t axis) {
+  return (axis == 0) ? lpf_ax : (axis == 1) ? lpf_ay : lpf_az;
+}
+
+// 가속도(중력 방향)로 진행축 기울기 계산. 50Hz 루프에서 새 IMU 샘플마다 호출
+void updateTilt() {
+  if (!lpf_init) {
+    lpf_ax = ax; lpf_ay = ay; lpf_az = az;
+    lpf_init = true;
+  } else {
+    lpf_ax += GRAV_FF_LPF_ALPHA * (ax - lpf_ax);
+    lpf_ay += GRAV_FF_LPF_ALPHA * (ay - lpf_ay);
+    lpf_az += GRAV_FF_LPF_ALPHA * (az - lpf_az);
+  }
+
+  float norm = sqrtf(lpf_ax * lpf_ax + lpf_ay * lpf_ay + lpf_az * lpf_az);
+  if (norm < GRAV_FF_G_MIN || norm > GRAV_FF_G_MAX) return;   // 충격/가감속 중: 직전 값 유지
+
+  float a_fwd = IMU_FWD_SIGN * imuAxis(IMU_FWD_AXIS);
+  float a_lat = IMU_LAT_SIGN * imuAxis(IMU_LAT_AXIS);
+
+  g_along   = constrain(a_fwd / norm, -1.0f, 1.0f);              // = sin(pitch)
+  imu_pitch = asinf(g_along) * RAD_TO_DEG;
+  imu_roll  = asinf(constrain(a_lat / norm, -1.0f, 1.0f)) * RAD_TO_DEG;
+}
+
+// 주행 명령(drive, -400~400)에 더할 중력 보정량. 보정 조건이 아니면 0
+//   - 오르막으로 주행(전진 오르막 / 후진 오르막) 시 같은 방향으로 출력 증가
+//   - 내리막 주행 시 출력 감소. 단, 보정 때문에 진행방향이 뒤집히지는 않음
+float gravityFeedForward(float drive) {
+  grav_ff = 0;
+  if (!grav_ff_on || !bmi160_ready || !lpf_init) return 0;
+  if ((millis() - imu_last_ok_ms) > IMU_STALE_MS) return 0;     // IMU 응답 없음
+  if (drive == 0) return 0;                                      // 스틱 중립/전진 차단 시 보정 없음
+
+  // FORWARD_SIGN: drive 부호를 로버 실제 전진 방향 기준으로 맞춤
+  float ff = FORWARD_SIGN * GRAV_FF_GAIN * g_along;
+  ff = constrain(ff, -GRAV_FF_MAX, GRAV_FF_MAX);
+
+  // 방향 반전 방지: 보정 후에도 명령 부호 유지 (내리막에서 최소 0)
+  float out = drive + ff;
+  if (drive > 0 && out < 0) ff = -drive;
+  if (drive < 0 && out > 0) ff = -drive;
+
+  grav_ff = ff;
+  return ff;
 }
 
 // ===============================================================================================
@@ -621,13 +715,16 @@ void Gmotor(int m) {
   if (m == PM_on)  digitalWrite(PUMP_PIN, HIGH);
 }
 
-// 패킷: =,adc0,adc1,adc2,adc3,adc4,adc5,adc7,gz,dist_left,dist_right,flags
-//   flags: bit0 = 장애물 전진차단, bit1 = ToF 고장, bit2 = RC 수신 정상
+// 패킷: =,adc0,adc1,adc2,adc3,adc4,adc5,adc6,gz,dist_left,dist_right,flags,pitch_x10,roll_x10,grav_ff
+//   flags: bit0 = 장애물 전진차단, bit1 = ToF 고장, bit2 = RC 수신 정상, bit3 = 중력보정 ON
+//   (OpenRB-150 은 A0~A6 까지 있으므로 원본의 adc7 자리는 A6 으로 채움)
 void HC12() {
-  int flags = (obstacle ? 1 : 0) | (tof_fault ? 2 : 0) | (Ocu ? 4 : 0);
-  char buf[96];
-  snprintf(buf, sizeof(buf), "=,%d,%d,%d,%d,%d,%d,%d,%d,%u,%u,%d",
-           analogRead(A0), analogRead(A1), analogRead(A2), analogRead(A3),           
-           (int)gz, dist_left, dist_right, flags);
+  int flags = (obstacle ? 1 : 0) | (tof_fault ? 2 : 0) | (Ocu ? 4 : 0) | (grav_ff_on ? 8 : 0);
+  char buf[128];
+  snprintf(buf, sizeof(buf), "=,%d,%d,%d,%d,%d,%d,%d,%d,%u,%u,%d,%d,%d,%d",
+           analogRead(A0), analogRead(A1), analogRead(A2), analogRead(A3),
+           analogRead(A4), analogRead(A5), analogRead(A6),
+           (int)gz, dist_left, dist_right, flags,
+           (int)(imu_pitch * 10), (int)(imu_roll * 10), (int)grav_ff);
   HC12_SERIAL.println(buf);
 }
