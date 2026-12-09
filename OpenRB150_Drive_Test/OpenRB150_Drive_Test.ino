@@ -5,10 +5,10 @@
  * 센서(BMI160, VL6180X), 다이나믹셀 로봇팔, 그라인더/펌프, HC-12 는 포함하지 않습니다.
  *
  *  - Radiolink R8FM PPM 입력 : Pin 6 (외부 인터럽트, FALLING)
- *  - 2-WAY ESC 주행          : Pin 4 (CH2)
+ *  - 2-WAY ESC 주행          : Pin 4 (CH3)
  *  - 2-WAY ESC 조향          : Pin 5 (CH4)
- *  - 페일세이프              : PPM 프레임 100ms 끊김 또는 CH6 스위치 범위 밖 → 즉시 중립 + 디스암
- *  - 아밍                    : 링크 정상 + CH6 ON + 스틱(CH2/CH4) 중립을 3초 연속 유지해야 출력 허용
+ *  - 페일세이프              : PPM 프레임 100ms 끊김 또는 CH7 스위치 범위 밖 → 즉시 중립 + 디스암
+ *  - 아밍                    : 링크 정상 + CH7 ON + 스틱(CH3/CH4) 중립을 3초 연속 유지해야 출력 허용
  *  - 출력 제한               : DRIVE_LIMIT (기본 30%) 로 ESC 출력 폭 제한
  *  - 시리얼 모니터(115200)   : 채널값/상태/출력 펄스를 100ms 주기로 출력
  *************************************************************************************************/
@@ -29,9 +29,9 @@
 #define PPM_TIMEOUT_US    100000UL  // 100ms 동안 프레임 없으면 수신 끊김 판정
 
 // 채널 할당 (Full_Control 과 동일)
-#define CH_DRIVE          2         // 주행 (스로틀/엘리베이터 스틱)
+#define CH_DRIVE          3         // 주행 전/후진 (CH3)
 #define CH_STEER          4         // 조향 (러더 스틱)
-#define CH_ENABLE         6         // 활성 스위치: 1100~1900us 범위일 때만 동작
+#define CH_ENABLE         7         // 활성 스위치: 1100~1900us 범위일 때만 동작
 
 // 출력
 #define ESC_NEUTRAL_US    1500
@@ -67,7 +67,7 @@ int      cmdDrive = 0, cmdSteer = 0;     // -400 ~ 400
 int      outDriveUs = ESC_NEUTRAL_US, outSteerUs = ESC_NEUTRAL_US;
 
 bool link_ok   = false;   // PPM 프레임 수신 중
-bool enable_ok = false;   // CH6 스위치 정상
+bool enable_ok = false;   // CH7 스위치 정상
 bool armed     = false;
 unsigned long arm_start_ms = 0;
 
@@ -194,7 +194,7 @@ void loop() {
   bool was_armed = armed;
   updateArming();
   if (was_armed && !armed) {
-    Serial.println(link_ok ? F("[FAILSAFE] CH6 스위치 OFF - 디스암")
+    Serial.println(link_ok ? F("[FAILSAFE] CH7 스위치 OFF - 디스암")
                            : F("[FAILSAFE] PPM 수신 끊김 - 디스암"));
   }
 
